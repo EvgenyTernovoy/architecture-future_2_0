@@ -1,0 +1,202 @@
+pipeline {
+    agent any
+    
+    parameters {
+        string(name: 'TERRAFORM_VERSION', defaultValue: '1.5.0', description: 'Версия Terraform')
+        string(name: 'ENVIRONMENT', defaultValue: 'production', description: 'Окружение')
+        choice(name: 'ACTION', choices: ['plan', 'apply', 'destroy'], description: 'Действие Terraform')
+        booleanParam(name: 'AUTO_APPROVE', defaultValue: false, description: 'Автоматическое подтверждение')
+    }
+    
+    environment {
+        // Чувствительные переменные задаются в Jenkins Credentials
+        MINIO_ACCESS_KEY = credentials('minio-access-key')
+        MINIO_SECRET_KEY = credentials('minio-secret-key')
+        AWS_ACCESS_KEY_ID = credentials('aws-access-key')
+        AWS_SECRET_ACCESS_KEY = credentials('aws-secret-key')
+        
+        // Другие переменные окружения
+        TF_VAR_environment = "${params.ENVIRONMENT}"
+        TF_IN_AUTOMATION = 'true'
+        TF_CLI_ARGS = "-no-color"
+    }
+    
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        disableConcurrentBuilds()
+        timeout(time: 30, unit: 'MINUTES')
+    }
+    
+    stages {
+        stage('Подготовка') {
+            steps {
+                script {
+                    // Установка Terraform
+                    sh """
+                    wget -q https://releases.hashicorp.com/terraform/${params.TERRAFORM_VERSION}/terraform_${params.TERRAFORM_VERSION}_linux_amd64.zip
+                    unzip -o terraform_${params.TERRAFORM_VERSION}_linux_amd64.zip
+                    sudo mv terraform /usr/local/bin/
+                    """
+                    
+                    // Проверка версии
+                    sh 'terraform version'
+                    
+                    // Создание .terraformrc для приватных модулей (опционально)
+                    sh 'echo "credentials \\"app.terraform.io\\" { token = \\"${TF_TOKEN}\\"" }" > ~/.terraformrc'
+                }
+            }
+        }
+        
+        stage('Инициализация Terraform') {
+            steps {
+                script {
+                    // Инициализация с удалённым бэкендом
+                    sh 'terraform init -reconfigure -input=false'
+                    
+                    // Валидация конфигурации
+                    sh 'terraform validate'
+                    
+                    // Форматирование кода
+                    sh 'terraform fmt -check -diff'
+                }
+            }
+            
+            post {
+                failure {
+                    echo 'Инициализация Terraform не удалась'
+                    // Очистка временных файлов
+                    sh 'rm -rf .terraform* terraform.tfstate*'
+                }
+            }
+        }
+        
+        stage('План Terraform') {
+            steps {
+                script {
+                    // Создание плана выполнения
+                    sh """
+                    terraform plan \
+                      -var="environment=${params.ENVIRONMENT}" \
+                      -out=tfplan \
+                      -input=false
+                    """
+                    
+                    // Сохранение плана как артефакта
+                    archiveArtifacts artifacts: 'tfplan', fingerprint: true
+                    
+                    // Публикация отчёта в Jenkins
+                    sh 'terraform show -no-color tfplan > tfplan.txt'
+                    publishHTML(target: [
+                        reportName: 'Terraform Plan',
+                        reportDir: '.',
+                        reportFiles: 'tfplan.txt',
+                        keepAll: true
+                    ])
+                }
+            }
+        }
+        
+        stage('Подтверждение (Approval)') {
+            when {
+                expression { 
+                    params.ACTION == 'apply' && !params.AUTO_APPROVE 
+                }
+            }
+            steps {
+                input(
+                    message: "Применить изменения Terraform?",
+                    ok: "Применить",
+                    submitter: "admin,terraform"
+                )
+            }
+        }
+        
+        stage('Применение/Удаление') {
+            steps {
+                script {
+                    switch(params.ACTION) {
+                        case 'apply':
+                            // Применение изменений
+                            sh 'terraform apply -input=false tfplan'
+                            break
+                        case 'destroy':
+                            // Уничтожение инфраструктуры
+                            sh """
+                            terraform plan -destroy \
+                              -var="environment=${params.ENVIRONMENT}" \
+                              -out=tfdestroyplan \
+                              -input=false
+                            """
+                            
+                            // Дополнительное подтверждение для destroy
+                            if (!params.AUTO_APPROVE) {
+                                input(
+                                    message: "УНИЧТОЖИТЬ инфраструктуру?",
+                                    ok: "Уничтожить",
+                                    submitter: "admin"
+                                )
+                            }
+                            
+                            sh 'terraform apply -input=false -auto-approve tfdestroyplan'
+                            break
+                        default:
+                            echo "Действие не требуется: ${params.ACTION}"
+                    }
+                }
+            }
+            
+            post {
+                always {
+                    // Очистка временных файлов
+                    sh 'rm -f tfplan tfdestroyplan'
+                }
+                success {
+                    // Экспорт выходных значений
+                    sh 'terraform output -json > terraform_output.json'
+                    archiveArtifacts artifacts: 'terraform_output.json'
+                    
+                    // Отправка уведомления
+                    echo 'Конвейер успешно завершён!'
+                }
+                failure {
+                    echo 'Конвейер завершился с ошибкой!'
+                    // Откат или дополнительные действия при ошибке
+                }
+            }
+        }
+    }
+    
+    post {
+        always {
+            // Всегда очищаем временные файлы
+            sh '''
+            rm -rf .terraform
+            rm -f .terraform.lock.hcl
+            rm -f *.tfplan
+            rm -f *.txt
+            rm -f *.json
+            '''
+            
+            // Очистка чувствительных данных из логов
+            cleanWs()
+        }
+        
+        success {
+            // Уведомление об успехе
+            emailext(
+                subject: "SUCCESS: Terraform Pipeline ${env.JOB_NAME} #${env.BUILD_NUMBER}",
+                body: "Конвейер успешно выполнен. Детали: ${env.BUILD_URL}",
+                to: 'team@example.com'
+            )
+        }
+        
+        failure {
+            // Уведомление об ошибке
+            emailext(
+                subject: "FAILURE: Terraform Pipeline ${env.JOB_NAME} #${env.BUILD_NUMBER}",
+                body: "Конвейер завершился с ошибкой. Проверьте: ${env.BUILD_URL}",
+                to: 'team@example.com'
+            )
+        }
+    }
+}
